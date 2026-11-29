@@ -1,0 +1,17 @@
+.ofo-settings small {
+    display: block;
+    opacity: 0.75;
+    margin: 4px 0 8px;
+    line-height: 1.4;
+}
+
+.ofo-settings .ofo-status {
+    margin-top: 6px;
+    font-size: 12px;
+    opacity: 0.8;
+    line-height: 1.4;
+}
+
+.ofo-settings .checkbox_label {
+    margin-top: 4px;
+}

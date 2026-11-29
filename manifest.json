@@ -1,0 +1,12 @@
+{
+    "display_name": "ST-OneForOne",
+    "loading_order": 50,
+    "requires": [],
+    "optional": [],
+    "js": "index.js",
+    "css": "style.css",
+    "author": "GoodluckNonan",
+    "version": "0.2.0",
+    "minimum_client_version": "1.12.0",
+    "auto_update": false
+}

@@ -1,0 +1,20 @@
+{
+    "name": "st-oneforone",
+    "version": "0.2.0",
+    "private": true,
+    "type": "module",
+    "description": "SillyTavern extension: send only the current turn's media attachments to the model.",
+    "license": "MIT",
+    "keywords": [
+        "sillytavern",
+        "sillytavern-extension",
+        "chat-completion",
+        "image"
+    ],
+    "engines": {
+        "node": ">=18"
+    },
+    "scripts": {
+        "test": "node test/core.test.mjs && node test/index.test.mjs && node test/event.test.mjs"
+    }
+}
