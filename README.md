@@ -7,7 +7,7 @@ SillyTavern 扩展：只把本轮媒体发给模型，历史媒体不进入请�
 - 历史媒体换不可见占位，不删消息、不改存档。
 - 本轮无图仍排除历史图。
 - 可选“补回本轮图片”。
-- 注入：自动、并入最后用户、工具前、末尾追加。
+- 注入：自动、并入最后用户、工具块前、末尾追加。
 
 ## 安装
 
@@ -19,4 +19,9 @@ SillyTavern 扩展：只把本轮媒体发给模型，历史媒体不进入请�
 
 ## 原理
 
-监听 `CHAT_COMPLETION_SETTINGS_READY`，按 `ctx.chat` 算本轮媒体数，复制 `generate_data.messages`：历史媒体换零宽文本；补回时把图片转 data URL 后插入。不改 `chat`/存档。
+监听 `CHAT_COMPLETION_SETTINGS_READY`，只改 `generate_data.messages` 的发送投影，不碰原 `chat` 和存档。本轮媒体只认 `ctx.chat` 最后一条 `is_user` 的 `extra.media`，先转 data URL；开启补回时，清掉 `[object Object]` 残留，把历史媒体全换成零宽文本，再按档位插入本轮图片。
+
+- `merge`：把图片并进最后一条 user，字符串正文转成文本片段，不新增消息、不加说明，也不删除或重排已有消息；适合重建后仍保留 user 结尾的预设，末尾 token 改动最小。
+- `before-tail`：先找到尾部连续的工具/函数块起点，在它前面插入新 user，并加 `【本轮附件】`；适合末尾带工具调用/结果的预设，user 不会插进 tool_calls 与 tool result 之间。
+- `append`：在末尾新增一条带 `【本轮附件】` 的 user，已有消息一概不动；适合重建后没有可用 user、只剩 system/assistant 的预设，兼容性最好，但会改变最后一条消息。
+- `auto`：先看尾部工具块：起点是 assistant 工具调用时用 `before-tail`；否则有 user 用 `merge`，没有 user 用 `append`。不确定预设结构时用它。
