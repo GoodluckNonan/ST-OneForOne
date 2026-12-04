@@ -21,6 +21,12 @@
  *   countImages(messages)
  *   roleOf(message)
  *   maskMediaExceptLast(messages, keepLast, options) -> { messages, changed, report }
+ *   hasToolFlow(messages)
+ *   tailScaffoldStart(messages)
+ *   lastUserIndex(messages)
+ *   scrubMediaArtifacts(messages, options) -> { messages, changed, report }
+ *   injectMedia(messages, parts, options) -> { messages, changed, report }
+ *   restoreMedia(messages, currentParts, options) -> { messages, changed, report }
  */
 
 export const DEFAULT_PRESERVE_ROLES = Object.freeze(['system', 'developer']);
@@ -332,4 +338,350 @@ export function maskMediaExceptLast(messages, keepLast = 0, options = {}) {
     report.messagesAfter = result.length;
 
     return { messages: result, changed: true, report };
+}
+
+/**
+ * Human-readable tag used only when a brand-new message has to be created.
+ * When media is merged into an existing user message, no tag is added: the
+ * preset's own text and token layout must stay untouched.
+ */
+export const MEDIA_NOTE_TEXT = '【本轮附件】';
+
+export const INJECTION_MODES = Object.freeze(['auto', 'merge', 'before-tail', 'append']);
+
+const ARTIFACT_TEST_RE = /\[\s*object Object\s*\]/i;
+const ARTIFACT_RE = /\s*(?:,\s*)*\[\s*object Object\s*\]\s*(?:,\s*)*/gi;
+const REPEATED_COMMA_RE = /(?:\s*,\s*){2,}/g;
+const EDGE_COMMA_RE = /^\s*,\s*|\s*,\s*$/g;
+const DOUBLE_SPACE_RE = /[ \t]{2,}/g;
+
+export function lastUserIndex(messages) {
+    if (!Array.isArray(messages)) {
+        return -1;
+    }
+
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+        if (roleOf(messages[index]) === 'user') {
+            return index;
+        }
+    }
+    return -1;
+}
+
+function isToolPart(part) {
+    if (!part || typeof part !== 'object') {
+        return false;
+    }
+
+    const type = mediaTypeOf(part);
+    if (type === 'tool_use' || type === 'tool_result'
+        || type === 'function_call' || type === 'function_response') {
+        return true;
+    }
+
+    return Boolean(part.functionCall || part.function_call
+        || part.functionResponse || part.function_response);
+}
+
+function isScaffoldMessage(message) {
+    if (!message || typeof message !== 'object') {
+        return false;
+    }
+
+    const role = roleOf(message);
+    if (role === 'tool' || role === 'function') {
+        return true;
+    }
+    if (Array.isArray(message.tool_calls) && message.tool_calls.length > 0) {
+        return true;
+    }
+    if (message.tool_call_id || message.function_call || message.functionCall) {
+        return true;
+    }
+
+    return Boolean(contentPartsOf(message)?.some(isToolPart));
+}
+
+/**
+ * True when the request contains a tool/function call or result. The default
+ * auto insertion strategy never inserts a new user message between an
+ * assistant tool call and its tool result; merging into the last user message
+ * is used instead.
+ */
+export function hasToolFlow(messages) {
+    return Array.isArray(messages) && messages.some(isScaffoldMessage);
+}
+
+/**
+ * Index of the first message in the trailing tool/function scaffold.
+ * Returns messages.length when there is no such tail.
+ */
+export function tailScaffoldStart(messages) {
+    if (!Array.isArray(messages)) {
+        return 0;
+    }
+
+    let index = messages.length;
+    while (index > 0 && isScaffoldMessage(messages[index - 1])) {
+        index -= 1;
+    }
+    return index;
+}
+
+function scrubText(text) {
+    const original = String(text);
+    if (!ARTIFACT_TEST_RE.test(original)) {
+        return original;
+    }
+
+    let cleaned = original.replace(ARTIFACT_RE, ' ');
+    cleaned = cleaned.replace(REPEATED_COMMA_RE, ', ');
+    cleaned = cleaned.replace(EDGE_COMMA_RE, '');
+    cleaned = cleaned.replace(DOUBLE_SPACE_RE, ' ');
+    return cleaned.trim();
+}
+
+/**
+ * Removes the `[object Object]` residue left when a preset stringifies an
+ * image-bearing content array. Only artifact-bearing text is touched; ordinary
+ * text is returned by identity.
+ */
+export function scrubMediaArtifacts(messages, options = {}) {
+    const emptyText = typeof options.emptyText === 'string' ? options.emptyText : '';
+
+    if (!Array.isArray(messages)) {
+        return { messages, changed: false, report: { changed: false, scrubbed: 0 } };
+    }
+
+    let changed = false;
+    let scrubbed = 0;
+
+    const result = messages.map(message => {
+        if (!message || typeof message !== 'object') {
+            return message;
+        }
+
+        const content = message.content;
+
+        if (typeof content === 'string') {
+            const next = scrubText(content);
+            if (next === content) {
+                return message;
+            }
+            changed = true;
+            scrubbed += 1;
+            return { ...message, content: next || emptyText };
+        }
+
+        if (!Array.isArray(content)) {
+            return message;
+        }
+
+        let localChanged = false;
+        const nextParts = content.map(part => {
+            if (part?.type !== 'text' || typeof part.text !== 'string') {
+                return part;
+            }
+
+            const next = scrubText(part.text);
+            if (next === part.text) {
+                return part;
+            }
+
+            localChanged = true;
+            scrubbed += 1;
+            return { ...part, text: next || MEDIA_MASK_TEXT };
+        });
+
+        if (!localChanged) {
+            return message;
+        }
+
+        changed = true;
+        return { ...message, content: nextParts };
+    });
+
+    return {
+        messages: changed ? result : messages,
+        changed,
+        report: { changed, scrubbed },
+    };
+}
+
+function normalizeMode(mode) {
+    return INJECTION_MODES.includes(mode) ? mode : 'auto';
+}
+
+function pickAutoMode(messages) {
+    const tail = tailScaffoldStart(messages);
+    if (tail < messages.length && roleOf(messages[tail]) === 'assistant') {
+        return 'before-tail';
+    }
+    if (lastUserIndex(messages) >= 0) {
+        return 'merge';
+    }
+    return 'append';
+}
+
+function userMessage(parts, note) {
+    const content = note
+        ? [{ type: 'text', text: note }, ...parts]
+        : parts.slice();
+    return { role: 'user', content };
+}
+
+function mergeIntoLastUser(messages, index, parts) {
+    const message = messages[index];
+    const existing = contentPartsOf(message);
+
+    let content;
+    if (existing) {
+        content = [...existing, ...parts];
+    } else if (typeof message.content === 'string' && message.content.length > 0) {
+        content = [{ type: 'text', text: message.content }, ...parts];
+    } else {
+        content = parts.slice();
+    }
+
+    const result = messages.slice();
+    result[index] = { ...message, content };
+    return result;
+}
+
+/**
+ * Inserts current-turn media parts into a messages array without deleting or
+ * reordering anything.
+ *
+ * Modes:
+ * - `auto`: merge into the last user message; when a trailing assistant
+ *   tool-call scaffold exists, insert one user message just before it.
+ * - `merge`: always merge into the last user message (or append when absent).
+ * - `before-tail`: insert one user message before the trailing tool scaffold.
+ * - `append`: append one user message at the end.
+ *
+ * A note is added only to newly created messages. Merging never adds text.
+ */
+export function injectMedia(messages, parts, options = {}) {
+    const mediaParts = Array.isArray(parts)
+        ? parts.filter(part => part && typeof part === 'object')
+        : [];
+
+    const length = Array.isArray(messages) ? messages.length : 0;
+    const baseReport = {
+        changed: false,
+        reason: 'no-messages',
+        requestedMode: normalizeMode(options.mode),
+        mode: normalizeMode(options.mode),
+        index: -1,
+        inserted: 0,
+        note: false,
+        messagesBefore: length,
+        messagesAfter: length,
+    };
+
+    if (!Array.isArray(messages) || messages.length === 0) {
+        return { messages, changed: false, report: baseReport };
+    }
+    if (mediaParts.length === 0) {
+        baseReport.reason = 'no-parts';
+        return { messages, changed: false, report: baseReport };
+    }
+
+    const requestedMode = normalizeMode(options.mode);
+    const mode = requestedMode === 'auto' ? pickAutoMode(messages) : requestedMode;
+    const note = options.note === false
+        ? ''
+        : (typeof options.note === 'string' ? options.note : MEDIA_NOTE_TEXT);
+
+    let result;
+    let index;
+    let usedMode = mode;
+
+    if (mode === 'merge') {
+        index = lastUserIndex(messages);
+        if (index >= 0) {
+            result = mergeIntoLastUser(messages, index, mediaParts);
+        } else {
+            index = messages.length;
+            usedMode = 'append';
+            result = [...messages, userMessage(mediaParts, note)];
+        }
+    } else if (mode === 'before-tail') {
+        index = tailScaffoldStart(messages);
+        result = messages.slice();
+        result.splice(index, 0, userMessage(mediaParts, note));
+    } else {
+        index = messages.length;
+        result = [...messages, userMessage(mediaParts, note)];
+    }
+
+    return {
+        messages: result,
+        changed: true,
+        report: {
+            ...baseReport,
+            changed: true,
+            reason: 'injected',
+            mode: usedMode,
+            index,
+            inserted: mediaParts.length,
+            note: Boolean(note) && usedMode !== 'merge',
+            messagesAfter: result.length,
+        },
+    };
+}
+
+/**
+ * Rebuilds the media layout of an outgoing message list: scrubs stringified
+ * media residue, masks every non-system media part, then inserts the
+ * current-turn parts with the chosen strategy.
+ */
+export function restoreMedia(messages, currentParts, options = {}) {
+    const length = Array.isArray(messages) ? messages.length : 0;
+    const report = {
+        changed: false,
+        reason: 'no-messages',
+        requestedMode: normalizeMode(options.mode),
+        mode: normalizeMode(options.mode),
+        index: -1,
+        inserted: 0,
+        scrubbed: 0,
+        maskedMedia: 0,
+        messagesBefore: length,
+        messagesAfter: length,
+    };
+
+    if (!Array.isArray(messages) || messages.length === 0) {
+        return { messages, changed: false, report };
+    }
+    if (!Array.isArray(currentParts) || currentParts.length === 0) {
+        report.reason = 'no-current-media';
+        return { messages, changed: false, report };
+    }
+
+    const scrubbed = scrubMediaArtifacts(messages, options);
+    const masked = maskMediaExceptLast(scrubbed.messages, 0, options);
+    const injected = injectMedia(masked.messages, currentParts, options);
+
+    if (!injected.changed) {
+        report.reason = injected.report.reason;
+        return { messages, changed: false, report };
+    }
+
+    return {
+        messages: injected.messages,
+        changed: true,
+        report: {
+            ...report,
+            changed: true,
+            reason: 'restored',
+            mode: injected.report.mode,
+            index: injected.report.index,
+            inserted: injected.report.inserted,
+            note: injected.report.note,
+            scrubbed: scrubbed.report.scrubbed,
+            maskedMedia: masked.report.maskedMedia,
+            messagesAfter: injected.messages.length,
+        },
+    };
 }

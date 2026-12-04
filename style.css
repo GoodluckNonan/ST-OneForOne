@@ -15,3 +15,15 @@
 .ofo-settings .checkbox_label {
     margin-top: 4px;
 }
+
+.ofo-settings .ofo_field {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 6px;
+}
+
+.ofo-settings .ofo_field select {
+    flex: 1;
+    min-width: 0;
+}

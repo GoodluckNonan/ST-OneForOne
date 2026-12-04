@@ -1,13 +1,15 @@
 /**
  * ST-OneForOne — SillyTavern adapter
  *
- * Listens to CHAT_COMPLETION_SETTINGS_READY, which fires after SillyTavern has
- * built the final `generate_data` object and immediately before the fetch to
- * `/api/backends/chat-completions/generate`.
+ * Two jobs, both applied only to the outgoing `generate_data.messages`:
  *
- * This adapter never deletes anything from the event's `chat` array. It only
- * assigns a projected messages array to `generate_data.messages`; the original
- * chat array, the chat archive and every message object stay untouched.
+ * 1. Keep media from the current turn and mask media from older turns.
+ * 2. Optionally restore current-turn media when a preset rebuilds the prompt
+ *    and drops the attachment. The restore mode is opt-in because moving an
+ *    image can change how a jailbreak preset reads the final tokens.
+ *
+ * Nothing here deletes a message, mutates the event's `chat` array, or writes
+ * to the chat archive. The original message objects are never modified.
  *
  * Current-turn media is determined from the live chat (`ctx.chat`) rather than
  * from "the last user message in the prompt". Prompts and presets may append a
@@ -20,17 +22,23 @@
  */
 
 import {
+    INJECTION_MODES,
     MEDIA_MASK_TEXT,
+    MEDIA_NOTE_TEXT,
     countImages,
     isMediaPart,
     maskMediaExceptLast,
+    restoreMedia,
 } from './core.js';
+import { clearMediaCache, mediaItemsToParts } from './media.js';
 
 export const MODULE_NAME = 'ST-OneForOne';
-export const VERSION = '0.3.0';
+export const VERSION = '0.4.0';
 
 export const DEFAULT_SETTINGS = Object.freeze({
     enabled: true,
+    restore: false,
+    injection: 'auto',
 });
 
 const STATUS_ID = 'ofo_status';
@@ -72,6 +80,10 @@ function readSettings(ctx) {
         ...DEFAULT_SETTINGS,
         ...stored,
         enabled: stored.enabled !== false,
+        restore: stored.restore === true,
+        injection: INJECTION_MODES.includes(stored.injection)
+            ? stored.injection
+            : DEFAULT_SETTINGS.injection,
     };
 }
 
@@ -196,15 +208,48 @@ export function chatMediaStats(chat) {
 }
 
 /**
+ * Returns the live attachment list for the last user message. This is the
+ * authoritative source for the restore feature; prompt contents are not.
+ *
+ * @param {Array<object>|undefined} chat
+ * @returns {Array<object|string>}
+ */
+export function currentMediaItems(chat) {
+    if (!Array.isArray(chat)) {
+        return [];
+    }
+
+    for (let index = chat.length - 1; index >= 0; index -= 1) {
+        if (!chat[index]?.is_user) {
+            continue;
+        }
+        const media = chat[index]?.extra?.media;
+        return Array.isArray(media) ? media.slice() : [];
+    }
+
+    return [];
+}
+
+/**
  * Applies the projection to a CHAT_COMPLETION_SETTINGS_READY payload.
  * The payload can be `generate_data` itself or an object wrapping it.
  *
+ * When `settings.restore` is true, current-turn images are materialized to
+ * data URLs and re-inserted with the selected strategy. If materialization
+ * produces no usable part, the normal mask-only projection is used instead.
+ *
  * @param {object} eventData
- * @param {{ enabled?: boolean }} [settings]
+ * @param {{ enabled?: boolean, restore?: boolean, injection?: string }} [settings]
  * @param {object|null} [ctx]
- * @returns {object} report
+ * @param {{ fetchImpl?: Function, readAsDataUrl?: Function }} [deps] test seams
+ * @returns {Promise<object>} report
  */
-export function applySettingsReadyToEvent(eventData, settings = DEFAULT_SETTINGS, ctx = getHostContext()) {
+export async function applySettingsReadyToEvent(
+    eventData,
+    settings = DEFAULT_SETTINGS,
+    ctx = getHostContext(),
+    deps = {},
+) {
     const generateData = generateDataOf(eventData);
 
     if (!generateData) {
@@ -228,6 +273,33 @@ export function applySettingsReadyToEvent(eventData, settings = DEFAULT_SETTINGS
     }
     if (stats.total === 0) {
         return emptyReport('no-media', messages);
+    }
+
+    if (settings.restore === true && stats.currentImages > 0) {
+        const items = currentMediaItems(ctx?.chat);
+        const materialized = await mediaItemsToParts(items, deps);
+        const usable = materialized.parts.filter(part => isMediaPart(part));
+
+        if (usable.length > 0) {
+            const restored = restoreMedia(messages, usable, {
+                mode: settings.injection,
+            });
+
+            if (restored.changed) {
+                generateData.messages = restored.messages;
+            }
+
+            return {
+                ...restored.report,
+                totalMedia: stats.total,
+                totalImages: stats.totalImages,
+                currentMedia: stats.current,
+                currentImages: stats.currentImages,
+                historyMedia: stats.total - stats.current,
+                historyImages: stats.totalImages - stats.currentImages,
+                media: materialized.report,
+            };
+        }
     }
 
     const result = maskMediaExceptLast(messages, stats.current);
@@ -258,6 +330,26 @@ function updateStatus(ctx = getHostContext()) {
     element.textContent = `本轮 ${stats.currentImages}/全部 ${stats.totalImages}`;
 }
 
+function syncControls(container, ctx) {
+    const settings = getSettings(ctx);
+
+    const enabled = container.querySelector('#ofo_enabled');
+    if (enabled) {
+        enabled.checked = settings.enabled;
+    }
+
+    const restore = container.querySelector('#ofo_restore');
+    if (restore) {
+        restore.checked = settings.restore;
+    }
+
+    const injection = container.querySelector('#ofo_injection');
+    if (injection) {
+        injection.value = settings.injection;
+        injection.disabled = !settings.restore;
+    }
+}
+
 function buildSettingsPanel() {
     const container = document.createElement('div');
     container.id = SETTINGS_ID;
@@ -274,6 +366,20 @@ function buildSettingsPanel() {
                     <span>只发送本轮媒体</span>
                 </label>
                 <small class="ofo_note">历史图片/视频/音频不会进入请求；不删除消息，不改存档。</small>
+                <label class="checkbox_label" for="ofo_restore">
+                    <input id="ofo_restore" type="checkbox" />
+                    <span>预设重建后补回本轮图片</span>
+                </label>
+                <small class="ofo_note">仅对会重建 messages、导致图片丢失的预设开启。默认关闭。</small>
+                <label class="ofo_field" for="ofo_injection">
+                    <span>注入位置</span>
+                    <select id="ofo_injection">
+                        <option value="auto">自动（最小改动）</option>
+                        <option value="merge">并入最后一条 user</option>
+                        <option value="before-tail">插在尾部工具块前</option>
+                        <option value="append">末尾追加 user</option>
+                    </select>
+                </label>
                 <div id="${STATUS_ID}" class="ofo_status">本轮 0/全部 0</div>
             </div>
         </div>
@@ -286,6 +392,7 @@ export function renderSettingsPanel(ctx = getHostContext()) {
         return false;
     }
     if (document.getElementById(SETTINGS_ID)) {
+        syncControls(document.getElementById(SETTINGS_ID), ctx);
         updateStatus(ctx);
         return true;
     }
@@ -303,16 +410,42 @@ export function renderSettingsPanel(ctx = getHostContext()) {
     renderRetries = 0;
     const container = buildSettingsPanel();
     parent.append(container);
+    syncControls(container, ctx);
 
-    const checkbox = container.querySelector('#ofo_enabled');
-    if (checkbox) {
-        checkbox.checked = getSettings(ctx).enabled;
-        checkbox.addEventListener('change', () => {
+    const enabled = container.querySelector('#ofo_enabled');
+    if (enabled) {
+        enabled.addEventListener('change', () => {
             const settings = getSettings(ctx);
-            settings.enabled = Boolean(checkbox.checked);
+            settings.enabled = Boolean(enabled.checked);
             writeSettings(ctx, settings);
             lastReport = null;
+            syncControls(container, ctx);
             updateStatus(ctx);
+        });
+    }
+
+    const restore = container.querySelector('#ofo_restore');
+    if (restore) {
+        restore.addEventListener('change', () => {
+            const settings = getSettings(ctx);
+            settings.restore = Boolean(restore.checked);
+            writeSettings(ctx, settings);
+            lastReport = null;
+            syncControls(container, ctx);
+            updateStatus(ctx);
+        });
+    }
+
+    const injection = container.querySelector('#ofo_injection');
+    if (injection) {
+        injection.addEventListener('change', () => {
+            const settings = getSettings(ctx);
+            settings.injection = INJECTION_MODES.includes(injection.value)
+                ? injection.value
+                : DEFAULT_SETTINGS.injection;
+            writeSettings(ctx, settings);
+            lastReport = null;
+            syncControls(container, ctx);
         });
     }
 
@@ -320,14 +453,29 @@ export function renderSettingsPanel(ctx = getHostContext()) {
     return true;
 }
 
-function handleSettingsReady(eventData) {
+async function handleSettingsReady(eventData) {
     const ctx = getHostContext();
-    const report = applySettingsReadyToEvent(eventData, getSettings(ctx), ctx);
-    lastReport = report;
+
+    try {
+        const report = await applySettingsReadyToEvent(
+            eventData,
+            getSettings(ctx),
+            ctx,
+        );
+        lastReport = report;
+    } catch (error) {
+        console.error('[ST-OneForOne] restore failed', error);
+        lastReport = {
+            ...emptyReport('error'),
+            error: error instanceof Error ? error.message : String(error),
+        };
+    }
+
     updateStatus(ctx);
 }
 
 function handleChatChanged() {
+    clearMediaCache();
     lastReport = null;
     updateStatus(getHostContext());
 }
@@ -363,13 +511,15 @@ function exposeApi() {
             const settings = getSettings(ctx);
             settings.enabled = Boolean(value);
             writeSettings(ctx, settings);
-
-            if (typeof document !== 'undefined') {
-                const checkbox = document.getElementById('ofo_enabled');
-                if (checkbox) {
-                    checkbox.checked = settings.enabled;
-                }
-            }
+            syncControlsById('ofo_enabled', settings.enabled);
+            updateStatus(ctx);
+        },
+        setRestore(value) {
+            const ctx = getHostContext();
+            const settings = getSettings(ctx);
+            settings.restore = Boolean(value);
+            writeSettings(ctx, settings);
+            syncControlsById('ofo_restore', settings.restore);
             updateStatus(ctx);
         },
         report: () => ({
@@ -381,13 +531,32 @@ function exposeApi() {
         }),
         applySettingsReadyToEvent,
         chatMediaStats,
+        currentMediaItems,
         maskMediaExceptLast,
+        restoreMedia,
+        mediaItemsToParts,
         isMediaPart,
         countImages,
         MEDIA_MASK_TEXT,
+        MEDIA_NOTE_TEXT,
+        INJECTION_MODES,
     };
 
     globalThis.__oneForOne = api;
+}
+
+function syncControlsById(id, checked) {
+    if (typeof document === 'undefined') {
+        return;
+    }
+    const element = document.getElementById(id);
+    if (element) {
+        element.checked = Boolean(checked);
+    }
+    const container = document.getElementById(SETTINGS_ID);
+    if (container) {
+        syncControls(container, getHostContext());
+    }
 }
 
 export async function init() {

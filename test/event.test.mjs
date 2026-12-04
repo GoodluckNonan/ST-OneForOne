@@ -48,7 +48,7 @@ test('init subscribes to CHAT_COMPLETION_SETTINGS_READY and projects the outgoin
         ],
     };
 
-    handlers.get('chat-completion-settings-ready')(generateData);
+    await handlers.get('chat-completion-settings-ready')(generateData);
 
     assert.notEqual(generateData.messages, chat);
     assert.equal(generateData.messages.length, 4);
