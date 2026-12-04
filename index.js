@@ -9,6 +9,11 @@
  * assigns a projected messages array to `generate_data.messages`; the original
  * chat array, the chat archive and every message object stay untouched.
  *
+ * Current-turn media is determined from the live chat (`ctx.chat`) rather than
+ * from "the last user message in the prompt". Prompts and presets may append a
+ * final user/system instruction after the chat history; trusting the prompt's
+ * last user would then hide the real current image as well.
+ *
  * The host is accessed through globalThis.SillyTavern.getContext(), so this
  * file works both from public/scripts/extensions/ST-OneForOne and from
  * public/scripts/extensions/third-party/ST-OneForOne.
@@ -16,237 +21,224 @@
 
 import {
     MEDIA_MASK_TEXT,
-    countMediaParts,
-    findCurrentTurnStart,
+    countImages,
     isMediaPart,
-    maskHistoricalMedia,
-    summarizeMedia,
+    maskMediaExceptLast,
 } from './core.js';
 
 export const MODULE_NAME = 'ST-OneForOne';
-export const VERSION = '0.2.0';
+export const VERSION = '0.3.0';
 
 export const DEFAULT_SETTINGS = Object.freeze({
     enabled: true,
-    debug: false,
 });
 
-const LOG_PREFIX = '[ST-OneForOne] ';
 const STATUS_ID = 'ofo_status';
 const SETTINGS_ID = 'ofo_settings';
+const MAX_RENDER_RETRIES = 20;
+const RENDER_RETRY_DELAY = 500;
 
 let initialized = false;
 let installed = false;
 let lastReport = null;
+let renderRetries = 0;
 let fallbackSettings = { ...DEFAULT_SETTINGS };
-let settingsRenderRetry = 0;
 
 export function getHostContext() {
     try {
-        const host = globalThis.SillyTavern;
-        if (host && typeof host.getContext === 'function') {
-            return host.getContext();
-        }
+        return globalThis.SillyTavern?.getContext?.() ?? null;
     } catch (error) {
-        console.error(LOG_PREFIX, 'getContext failed', error);
+        console.error('[ST-OneForOne] getContext failed', error);
+        return null;
     }
-    return null;
+}
+
+function readSettings(ctx) {
+    const store = ctx?.extensionSettings;
+    if (!store) {
+        return { ...fallbackSettings };
+    }
+
+    if (!store[MODULE_NAME] || typeof store[MODULE_NAME] !== 'object') {
+        store[MODULE_NAME] = { ...DEFAULT_SETTINGS };
+    }
+
+    const stored = store[MODULE_NAME];
+    if ('debug' in stored) {
+        delete stored.debug;
+    }
+
+    return {
+        ...DEFAULT_SETTINGS,
+        ...stored,
+        enabled: stored.enabled !== false,
+    };
 }
 
 export function getSettings(ctx = getHostContext()) {
-    const store = ctx && ctx.extensionSettings;
-
-    if (!store || typeof store !== 'object') {
-        return fallbackSettings;
-    }
-
-    let settings = store[MODULE_NAME];
-
-    if (!settings || typeof settings !== 'object') {
-        settings = { ...DEFAULT_SETTINGS };
-        store[MODULE_NAME] = settings;
-    }
-
-    if (typeof settings.enabled !== 'boolean') {
-        settings.enabled = DEFAULT_SETTINGS.enabled;
-    }
-    if (typeof settings.debug !== 'boolean') {
-        settings.debug = DEFAULT_SETTINGS.debug;
-    }
-
-    fallbackSettings = settings;
-    return settings;
+    return readSettings(ctx);
 }
 
 function persistSettings(ctx) {
     try {
         ctx?.saveSettingsDebounced?.();
     } catch (error) {
-        console.error(LOG_PREFIX, 'saveSettingsDebounced failed', error);
+        console.error('[ST-OneForOne] saveSettingsDebounced failed', error);
     }
 }
 
-function log(settings, ...args) {
-    if (settings?.debug) {
-        console.debug(LOG_PREFIX, ...args);
+function writeSettings(ctx, settings) {
+    const store = ctx?.extensionSettings;
+    if (store) {
+        store[MODULE_NAME] = { ...settings };
+    } else {
+        fallbackSettings = { ...settings };
     }
-}
-
-function skippedReport(reason, messages) {
-    const summary = summarizeMedia(messages, -1);
-    const length = Array.isArray(messages) ? messages.length : 0;
-
-    return {
-        changed: false,
-        reason,
-        anchorIndex: -1,
-        anchorRole: '',
-        messagesBefore: length,
-        messagesAfter: length,
-        totalMedia: summary.total,
-        currentMedia: summary.total,
-        historyMedia: 0,
-        preservedMedia: 0,
-        maskedMedia: 0,
-        keptMedia: summary.total,
-    };
+    persistSettings(ctx);
 }
 
 function generateDataOf(eventData) {
     if (!eventData || typeof eventData !== 'object') {
         return null;
     }
-
-    // CHAT_COMPLETION_SETTINGS_READY emits generate_data directly. Accepting a
-    // wrapper as well keeps the adapter easy to call from tests or host code.
     if (Array.isArray(eventData.messages)) {
         return eventData;
     }
-
     if (eventData.generate_data && Array.isArray(eventData.generate_data.messages)) {
         return eventData.generate_data;
     }
-
     return null;
 }
 
+function emptyReport(reason, messages = []) {
+    const length = Array.isArray(messages) ? messages.length : 0;
+    return {
+        changed: false,
+        reason,
+        messagesBefore: length,
+        messagesAfter: length,
+        totalMedia: 0,
+        totalImages: 0,
+        currentMedia: 0,
+        currentImages: 0,
+        historyMedia: 0,
+        historyImages: 0,
+        preservedMedia: 0,
+        preservedImages: 0,
+        maskedMedia: 0,
+        maskedImages: 0,
+        keptMedia: 0,
+        keptImages: 0,
+    };
+}
+
+function isImageMedia(media) {
+    const type = typeof media?.type === 'string' ? media.type.toLowerCase() : '';
+    return !type || type.startsWith('image');
+}
+
 /**
- * Host-independent event application. Exported so the event contract can be
- * tested without a browser.
+ * Counts media in the live chat. `current` is the media attached to the last
+ * user message — the message that starts the turn being generated. Assistant
+ * messages after it (including a reply being regenerated) are not current
+ * attachments; they are history by the time the next request is built.
  *
- * @param {object} eventData `generate_data`, or an object containing it
- * @param {{ enabled?: boolean }} settings
+ * @param {Array<object>|undefined} chat
+ * @returns {{ available: boolean, hasUser: boolean, total: number, totalImages: number, current: number, currentImages: number }}
+ */
+export function chatMediaStats(chat) {
+    const stats = {
+        available: false,
+        hasUser: false,
+        total: 0,
+        totalImages: 0,
+        current: 0,
+        currentImages: 0,
+    };
+
+    if (!Array.isArray(chat)) {
+        return stats;
+    }
+
+    stats.available = true;
+
+    let lastUser = -1;
+    for (let index = chat.length - 1; index >= 0; index -= 1) {
+        if (chat[index]?.is_user) {
+            lastUser = index;
+            break;
+        }
+    }
+    stats.hasUser = lastUser >= 0;
+
+    for (let index = 0; index < chat.length; index += 1) {
+        const media = chat[index]?.extra?.media;
+        if (!Array.isArray(media)) {
+            continue;
+        }
+
+        for (const item of media) {
+            stats.total += 1;
+            const image = isImageMedia(item);
+            if (image) {
+                stats.totalImages += 1;
+            }
+            if (index === lastUser) {
+                stats.current += 1;
+                if (image) {
+                    stats.currentImages += 1;
+                }
+            }
+        }
+    }
+
+    return stats;
+}
+
+/**
+ * Applies the projection to a CHAT_COMPLETION_SETTINGS_READY payload.
+ * The payload can be `generate_data` itself or an object wrapping it.
+ *
+ * @param {object} eventData
+ * @param {{ enabled?: boolean }} [settings]
+ * @param {object|null} [ctx]
  * @returns {object} report
  */
-export function applySettingsReadyToEvent(eventData, settings = DEFAULT_SETTINGS) {
+export function applySettingsReadyToEvent(eventData, settings = DEFAULT_SETTINGS, ctx = getHostContext()) {
     const generateData = generateDataOf(eventData);
 
     if (!generateData) {
-        return skippedReport('no-messages', undefined);
+        return emptyReport('no-messages');
     }
-
     if (!settings || settings.enabled === false) {
-        return skippedReport('disabled', generateData.messages);
+        return emptyReport('disabled', generateData.messages);
     }
 
     const messages = generateData.messages;
-
     if (!Array.isArray(messages) || messages.length === 0) {
-        return skippedReport('no-messages', messages);
+        return emptyReport('no-messages', messages);
     }
 
-    const result = maskHistoricalMedia(messages);
+    const stats = chatMediaStats(ctx?.chat);
 
-    if (!result.changed) {
-        return result.report;
+    // Without the live chat we cannot tell current from historical. Doing
+    // nothing is safer than hiding the image the user just sent.
+    if (!stats.available || !stats.hasUser) {
+        return emptyReport('no-chat', messages);
+    }
+    if (stats.total === 0) {
+        return emptyReport('no-media', messages);
     }
 
-    // This replaces only the outgoing copy. `eventData.chat` and the chat
-    // archive are never touched.
-    generateData.messages = result.messages;
+    const result = maskMediaExceptLast(messages, stats.current);
+    if (result.changed) {
+        generateData.messages = result.messages;
+    }
 
     return result.report;
 }
 
-function handleSettingsReady(eventData) {
-    try {
-        const ctx = getHostContext();
-        const settings = getSettings(ctx);
-        const report = applySettingsReadyToEvent(eventData, settings);
-
-        lastReport = report;
-        updateStatus(ctx);
-
-        if (report.changed) {
-            log(settings, `masked ${report.maskedMedia} historical media, kept ${report.keptMedia}`);
-        } else {
-            log(settings, `no change (${report.reason})`);
-        }
-    } catch (error) {
-        // Never break a generation because the masker failed.
-        console.error(LOG_PREFIX, 'settings handling failed', error);
-    }
-}
-
-function installEvent(ctx) {
-    const eventTypes = ctx?.eventTypes || ctx?.event_types || {};
-    const settingsReady = eventTypes.CHAT_COMPLETION_SETTINGS_READY;
-
-    if (!settingsReady || !ctx?.eventSource || typeof ctx.eventSource.on !== 'function') {
-        return false;
-    }
-
-    ctx.eventSource.on(settingsReady, handleSettingsReady);
-
-    const chatChanged = eventTypes.CHAT_CHANGED;
-    if (chatChanged) {
-        ctx.eventSource.on(chatChanged, () => {
-            lastReport = null;
-            updateStatus(ctx);
-        });
-    }
-
-    installed = true;
-    return true;
-}
-
-function statusContainer() {
-    return document.getElementById('extensions_settings')
-        || document.getElementById('extensions_settings2');
-}
-
-function statusText(settings) {
-    if (!settings.enabled) {
-        return '已停用：请求原样发送。';
-    }
-
-    if (!lastReport) {
-        return '尚未发送请求。';
-    }
-
-    switch (lastReport.reason) {
-        case 'changed': {
-            const preserved = lastReport.preservedMedia > 0
-                ? `（含 ${lastReport.preservedMedia} 个系统提示媒体）`
-                : '';
-            return `上次请求：遮蔽 ${lastReport.maskedMedia} 个历史媒体，保留 ${lastReport.keptMedia} 个本轮媒体${preserved}；消息数量未变。`;
-        }
-        case 'no-history-media':
-            return '上次请求：没有历史轮次媒体，未改动。';
-        case 'no-media':
-            return '上次请求：没有媒体，未改动。';
-        case 'no-anchor':
-            return '上次请求：没有可识别的用户消息，未改动。';
-        case 'no-messages':
-            return '上次请求：消息为空，未改动。';
-        case 'disabled':
-            return '上次请求：插件已停用，未改动。';
-        default:
-            return `上次请求：${lastReport.reason || '未改动'}。`;
-    }
-}
-
-export function updateStatus(ctx = getHostContext()) {
+function updateStatus(ctx = getHostContext()) {
     if (typeof document === 'undefined') {
         return;
     }
@@ -256,43 +248,21 @@ export function updateStatus(ctx = getHostContext()) {
         return;
     }
 
-    element.textContent = statusText(getSettings(ctx));
+    const settings = getSettings(ctx);
+    if (!settings.enabled) {
+        element.textContent = '已停用';
+        return;
+    }
+
+    const stats = chatMediaStats(ctx?.chat);
+    element.textContent = `本轮 ${stats.currentImages}/全部 ${stats.totalImages}`;
 }
 
-function renderSettingsPanel(ctx) {
-    if (typeof document === 'undefined') {
-        return;
-    }
-
-    const container = statusContainer();
-    if (!container) {
-        if (settingsRenderRetry < 40) {
-            settingsRenderRetry += 1;
-            setTimeout(() => renderSettingsPanel(ctx), 250);
-        }
-        return;
-    }
-
-    const settings = getSettings(ctx);
-    const existing = document.getElementById(SETTINGS_ID);
-
-    if (existing) {
-        const enabled = existing.querySelector('#ofo_enabled');
-        const debug = existing.querySelector('#ofo_debug');
-        if (enabled) {
-            enabled.checked = settings.enabled;
-        }
-        if (debug) {
-            debug.checked = settings.debug;
-        }
-        updateStatus(ctx);
-        return;
-    }
-
-    const block = document.createElement('div');
-    block.id = SETTINGS_ID;
-    block.className = 'ofo-settings';
-    block.innerHTML = `
+function buildSettingsPanel() {
+    const container = document.createElement('div');
+    container.id = SETTINGS_ID;
+    container.className = 'extension_container ofo-settings ofo_container';
+    container.innerHTML = `
         <div class="inline-drawer">
             <div class="inline-drawer-toggle inline-drawer-header">
                 <b>ST-OneForOne</b>
@@ -300,133 +270,154 @@ function renderSettingsPanel(ctx) {
             </div>
             <div class="inline-drawer-content">
                 <label class="checkbox_label" for="ofo_enabled">
-                    <input id="ofo_enabled" type="checkbox">
-                    <span>只发送本轮媒体（图片/视频/音频）</span>
+                    <input id="ofo_enabled" type="checkbox" />
+                    <span>只发送本轮媒体</span>
                 </label>
-                <small>
-                    只改写本次发送给模型的副本，不会删除聊天存档、消息或任何 media 条目。
-                    历史媒体会替换为不可见占位文本；最新一条用户消息及其后的媒体保持原样。
-                </small>
-                <label class="checkbox_label" for="ofo_debug">
-                    <input id="ofo_debug" type="checkbox">
-                    <span>输出调试日志</span>
-                </label>
-                <div id="${STATUS_ID}" class="ofo-status">尚未发送请求。</div>
+                <small class="ofo_note">历史图片/视频/音频不会进入请求；不删除消息，不改存档。</small>
+                <div id="${STATUS_ID}" class="ofo_status">本轮 0/全部 0</div>
             </div>
         </div>
     `;
+    return container;
+}
 
-    container.appendChild(block);
-
-    const enabled = block.querySelector('#ofo_enabled');
-    const debug = block.querySelector('#ofo_debug');
-
-    enabled.checked = settings.enabled;
-    debug.checked = settings.debug;
-
-    enabled.addEventListener('change', () => {
-        settings.enabled = enabled.checked;
-        persistSettings(ctx);
+export function renderSettingsPanel(ctx = getHostContext()) {
+    if (typeof document === 'undefined') {
+        return false;
+    }
+    if (document.getElementById(SETTINGS_ID)) {
         updateStatus(ctx);
-    });
+        return true;
+    }
 
-    debug.addEventListener('change', () => {
-        settings.debug = debug.checked;
-        persistSettings(ctx);
-        updateStatus(ctx);
-    });
+    const parent = document.getElementById('extensions_settings')
+        || document.getElementById('extensions_settings2');
+    if (!parent) {
+        if (renderRetries < MAX_RENDER_RETRIES) {
+            renderRetries += 1;
+            setTimeout(() => renderSettingsPanel(ctx), RENDER_RETRY_DELAY);
+        }
+        return false;
+    }
 
+    renderRetries = 0;
+    const container = buildSettingsPanel();
+    parent.append(container);
+
+    const checkbox = container.querySelector('#ofo_enabled');
+    if (checkbox) {
+        checkbox.checked = getSettings(ctx).enabled;
+        checkbox.addEventListener('change', () => {
+            const settings = getSettings(ctx);
+            settings.enabled = Boolean(checkbox.checked);
+            writeSettings(ctx, settings);
+            lastReport = null;
+            updateStatus(ctx);
+        });
+    }
+
+    updateStatus(ctx);
+    return true;
+}
+
+function handleSettingsReady(eventData) {
+    const ctx = getHostContext();
+    const report = applySettingsReadyToEvent(eventData, getSettings(ctx), ctx);
+    lastReport = report;
     updateStatus(ctx);
 }
 
-function exposeDebugApi() {
-    globalThis.__oneForOne = {
+function handleChatChanged() {
+    lastReport = null;
+    updateStatus(getHostContext());
+}
+
+function installEventHandlers(ctx = getHostContext()) {
+    if (installed) {
+        return true;
+    }
+    if (!ctx?.eventSource || !ctx?.eventTypes) {
+        return false;
+    }
+
+    const readyEvent = ctx.eventTypes.CHAT_COMPLETION_SETTINGS_READY;
+    const changedEvent = ctx.eventTypes.CHAT_CHANGED;
+
+    if (readyEvent) {
+        ctx.eventSource.on(readyEvent, handleSettingsReady);
+    }
+    if (changedEvent) {
+        ctx.eventSource.on(changedEvent, handleChatChanged);
+    }
+
+    installed = true;
+    return true;
+}
+
+function exposeApi() {
+    const api = {
         version: VERSION,
-        getSettings: () => ({ ...getSettings() }),
+        getSettings: () => getSettings(getHostContext()),
         setEnabled(value) {
             const ctx = getHostContext();
             const settings = getSettings(ctx);
             settings.enabled = Boolean(value);
-            persistSettings(ctx);
+            writeSettings(ctx, settings);
 
-            const input = document.getElementById('ofo_enabled');
-            if (input) {
-                input.checked = settings.enabled;
+            if (typeof document !== 'undefined') {
+                const checkbox = document.getElementById('ofo_enabled');
+                if (checkbox) {
+                    checkbox.checked = settings.enabled;
+                }
             }
             updateStatus(ctx);
         },
         report: () => ({
             installed,
-            settings: { ...getSettings() },
-            last: lastReport,
+            version: VERSION,
+            settings: getSettings(getHostContext()),
+            lastReport,
+            stats: chatMediaStats(getHostContext()?.chat),
         }),
         applySettingsReadyToEvent,
-        maskHistoricalMedia,
+        chatMediaStats,
+        maskMediaExceptLast,
         isMediaPart,
-        findCurrentTurnStart,
-        countMediaParts,
-        summarizeMedia,
+        countImages,
         MEDIA_MASK_TEXT,
     };
+
+    globalThis.__oneForOne = api;
 }
 
-export async function init(ctx = getHostContext()) {
+export async function init() {
     if (initialized) {
-        return false;
+        return true;
     }
 
+    const ctx = getHostContext();
     if (!ctx) {
         return false;
     }
 
-    if (!installEvent(ctx)) {
-        return false;
-    }
-
     initialized = true;
+    readSettings(ctx);
+    installEventHandlers(ctx);
     renderSettingsPanel(ctx);
-    exposeDebugApi();
-
-    const settings = getSettings(ctx);
-    log(settings, `initialized v${VERSION}`);
-
+    exposeApi();
     return true;
 }
 
-function boot(attempt = 0) {
-    if (typeof document === 'undefined') {
-        return;
-    }
-
-    const ctx = getHostContext();
-
-    if (!ctx || !ctx.eventSource) {
-        if (attempt < 100) {
-            setTimeout(() => boot(attempt + 1), 200);
-        }
-        return;
-    }
-
-    const start = () => {
-        init(ctx).catch((error) => {
-            console.error(LOG_PREFIX, 'init failed', error);
-        });
-    };
-
-    if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', start, { once: true });
-    } else {
-        start();
-    }
-}
+const defaultExport = { init };
 
 if (typeof document !== 'undefined') {
-    boot();
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', () => { init(); }, { once: true });
+    } else {
+        init();
+    }
+} else {
+    init();
 }
 
-export default {
-    init,
-    MODULE_NAME,
-    VERSION,
-    DEFAULT_SETTINGS,
-};
+export default defaultExport;

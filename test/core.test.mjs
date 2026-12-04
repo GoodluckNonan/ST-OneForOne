@@ -3,11 +3,12 @@ import assert from 'node:assert/strict';
 
 import {
     MEDIA_MASK_TEXT,
+    countImageParts,
+    countImages,
     countMediaParts,
-    findCurrentTurnStart,
+    isImagePart,
     isMediaPart,
-    maskHistoricalMedia,
-    summarizeMedia,
+    maskMediaExceptLast,
 } from '../core.js';
 
 const IMG = (url = 'data:image/png;base64,AAAA') => ({
@@ -18,7 +19,7 @@ const TEXT = (text) => ({ type: 'text', text });
 const MASK = () => ({ type: 'text', text: MEDIA_MASK_TEXT });
 const message = (role, content) => ({ role, content });
 
-test('case 1: masks only the latest turn media', () => {
+test('keeps only the last image and masks earlier ones', () => {
     const messages = [
         message('user', [TEXT('u1'), IMG('one')]),
         message('assistant', [TEXT('a1')]),
@@ -27,9 +28,12 @@ test('case 1: masks only the latest turn media', () => {
         message('user', [TEXT('u3'), IMG('three')]),
     ];
 
-    const result = maskHistoricalMedia(messages);
+    const result = maskMediaExceptLast(messages, 1);
 
     assert.equal(result.changed, true);
+    assert.equal(result.report.totalImages, 3);
+    assert.equal(result.report.currentImages, 1);
+    assert.equal(result.report.historyImages, 2);
     assert.equal(result.report.maskedMedia, 2);
     assert.equal(result.report.keptMedia, 1);
     assert.equal(result.report.messagesBefore, 5);
@@ -46,7 +50,7 @@ test('case 1: masks only the latest turn media', () => {
     assert.equal(messages[0].content[1].image_url.url, 'one');
 });
 
-test('case 2: latest turn has no media, history media is still masked', () => {
+test('keepLast 0 masks all historical media', () => {
     const messages = [
         message('user', [TEXT('u1'), IMG('one')]),
         message('assistant', [TEXT('a1')]),
@@ -55,24 +59,25 @@ test('case 2: latest turn has no media, history media is still masked', () => {
         message('user', [TEXT('latest without media')]),
     ];
 
-    const result = maskHistoricalMedia(messages);
+    const result = maskMediaExceptLast(messages, 0);
 
     assert.equal(result.changed, true);
     assert.equal(result.report.maskedMedia, 2);
+    assert.equal(result.report.currentMedia, 0);
     assert.equal(result.report.keptMedia, 0);
     assert.equal(result.messages.length, 5);
     assert.equal(result.messages[4], messages[4]);
     assert.deepEqual(result.messages[4].content, [TEXT('latest without media')]);
 });
 
-test('case 3: no media anywhere is a complete no-op', () => {
+test('no media anywhere is a complete no-op', () => {
     const messages = [
         message('user', 'hello'),
         message('assistant', 'hi'),
         message('user', [TEXT('plain text part')]),
     ];
 
-    const result = maskHistoricalMedia(messages);
+    const result = maskMediaExceptLast(messages, 1);
 
     assert.equal(result.changed, false);
     assert.equal(result.messages, messages);
@@ -87,7 +92,7 @@ test('only current-turn media is a no-op', () => {
         message('user', [TEXT('u2'), IMG('only')]),
     ];
 
-    const result = maskHistoricalMedia(messages);
+    const result = maskMediaExceptLast(messages, 1);
 
     assert.equal(result.changed, false);
     assert.equal(result.messages, messages);
@@ -102,7 +107,7 @@ test('keeps an image-only historical message instead of dropping it', () => {
         message('user', [TEXT('now')]),
     ];
 
-    const result = maskHistoricalMedia(messages);
+    const result = maskMediaExceptLast(messages, 0);
 
     assert.equal(result.changed, true);
     assert.equal(result.report.maskedMedia, 1);
@@ -133,7 +138,7 @@ test('keeps tool flow intact and only masks its media', () => {
         message('user', [TEXT('now')]),
     ];
 
-    const result = maskHistoricalMedia(messages);
+    const result = maskMediaExceptLast(messages, 0);
 
     assert.equal(result.changed, true);
     assert.equal(result.report.maskedMedia, 2);
@@ -153,7 +158,7 @@ test('an assistant tool-call message keeps its image slot as text', () => {
     };
     const messages = [assistant, message('user', [TEXT('now')])];
 
-    const result = maskHistoricalMedia(messages);
+    const result = maskMediaExceptLast(messages, 0);
 
     assert.equal(result.changed, true);
     assert.deepEqual(result.messages[0].content, [MASK()]);
@@ -179,7 +184,7 @@ test('recognizes provider-specific media shapes and keeps file parts', () => {
         ]),
     ];
 
-    const result = maskHistoricalMedia(messages);
+    const result = maskMediaExceptLast(messages, 2);
 
     assert.equal(result.changed, true);
     assert.equal(result.report.maskedMedia, 1);
@@ -199,22 +204,23 @@ test('media detection covers common part types', () => {
     assert.equal(isMediaPart(TEXT('x')), false);
     assert.equal(isMediaPart({ type: 'file', file: { filename: 'x' } }), false);
     assert.equal(isMediaPart(null), false);
+
+    assert.equal(isImagePart(IMG()), true);
+    assert.equal(isImagePart({ type: 'image', source: { media_type: 'image/png', data: 'x' } }), true);
+    assert.equal(isImagePart({ type: 'input_image', image_url: 'x' }), true);
+    assert.equal(isImagePart({ type: 'video_url', video_url: { url: 'x' } }), false);
+    assert.equal(isImagePart({ type: 'input_audio', input_audio: { data: 'x' } }), false);
 });
 
-test('finds the last user message and summarizes media around it', () => {
+test('counts images separately from other media', () => {
     const messages = [
-        message('user', [IMG('a')]),
-        message('assistant', [TEXT('a')]),
-        message('user', [IMG('b'), IMG('c')]),
-        message('assistant', [TEXT('b')]),
+        message('user', [TEXT('u'), IMG(), { type: 'video_url', video_url: { url: 'v' } }]),
+        message('assistant', [{ type: 'input_audio', input_audio: { data: 'a' } }]),
     ];
 
-    assert.equal(findCurrentTurnStart(messages), 2);
-    assert.equal(findCurrentTurnStart([]), -1);
-    assert.equal(findCurrentTurnStart([message('assistant', 'x')]), -1);
-
-    assert.deepEqual(summarizeMedia(messages, 2), { total: 3, current: 2, history: 1, preserved: 0 });
-    assert.equal(countMediaParts(messages[2]), 2);
+    assert.equal(countMediaParts(messages[0]), 2);
+    assert.equal(countImageParts(messages[0]), 1);
+    assert.equal(countImages(messages), 1);
 });
 
 test('preserves media that belongs to a system prompt', () => {
@@ -226,11 +232,13 @@ test('preserves media that belongs to a system prompt', () => {
         message('user', [TEXT('now')]),
     ];
 
-    const result = maskHistoricalMedia(messages);
+    const result = maskMediaExceptLast(messages, 0);
 
     assert.equal(result.changed, true);
     assert.equal(result.report.maskedMedia, 1);
     assert.equal(result.report.preservedMedia, 1);
+    assert.equal(result.report.totalImages, 2);
+    assert.equal(result.report.keptImages, 1);
     assert.deepEqual(result.messages[0].content, [TEXT('system'), systemImage]);
     assert.equal(result.messages[0], messages[0]);
 });
@@ -241,44 +249,55 @@ test('system-only historical media is a no-op', () => {
         message('user', [TEXT('now')]),
     ];
 
-    const result = maskHistoricalMedia(messages);
+    const result = maskMediaExceptLast(messages, 0);
 
     assert.equal(result.changed, false);
     assert.equal(result.messages, messages);
-    assert.equal(result.report.reason, 'no-history-media');
+    assert.equal(result.report.reason, 'no-media');
     assert.equal(result.report.preservedMedia, 1);
 });
 
-test('no user message is a no-op', () => {
-    const messages = [
-        message('system', [IMG('system-image')]),
-        message('assistant', [TEXT('a')]),
-    ];
-
-    const result = maskHistoricalMedia(messages);
-
-    assert.equal(result.changed, false);
-    assert.equal(result.messages, messages);
-    assert.equal(result.report.reason, 'no-anchor');
-    assert.equal(result.report.keptMedia, 1);
-});
-
-test('supports an explicit anchorIndex override', () => {
+test('keepLast larger than the media count is a no-op', () => {
     const messages = [
         message('user', [TEXT('u1'), IMG('one')]),
         message('assistant', [TEXT('a1')]),
         message('user', [TEXT('u2'), IMG('two')]),
     ];
 
-    const result = maskHistoricalMedia(messages, { anchorIndex: 0 });
+    const result = maskMediaExceptLast(messages, 99);
 
     assert.equal(result.changed, false);
     assert.equal(result.messages, messages);
+    assert.equal(result.report.reason, 'no-history-media');
+    assert.equal(result.report.currentMedia, 2);
+});
+
+test('keeps the last two media parts and masks the rest', () => {
+    const messages = [
+        message('user', [IMG('one')]),
+        message('assistant', [TEXT('a')]),
+        message('user', [IMG('two'), IMG('three')]),
+    ];
+
+    const result = maskMediaExceptLast(messages, 2);
+
+    assert.equal(result.changed, true);
+    assert.equal(result.report.maskedMedia, 1);
+    assert.deepEqual(result.messages[0].content, [MASK()]);
+    assert.deepEqual(result.messages[2].content, [IMG('two'), IMG('three')]);
+});
+
+test('supports a custom mask text', () => {
+    const messages = [message('user', [IMG('one')]), message('user', [TEXT('now')])];
+    const result = maskMediaExceptLast(messages, 0, { maskText: '[old image]' });
+
+    assert.equal(result.changed, true);
+    assert.deepEqual(result.messages[0].content, [TEXT('[old image]')]);
 });
 
 test('empty input is a no-op', () => {
     const messages = [];
-    const result = maskHistoricalMedia(messages);
+    const result = maskMediaExceptLast(messages, 1);
 
     assert.equal(result.changed, false);
     assert.equal(result.messages, messages);
