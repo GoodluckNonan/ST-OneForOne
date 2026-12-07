@@ -33,7 +33,7 @@ import {
 import { clearMediaCache, mediaItemsToParts } from './media.js';
 
 export const MODULE_NAME = 'ST-OneForOne';
-export const VERSION = '0.4.0';
+export const VERSION = '0.4.1';
 
 export const DEFAULT_SETTINGS = Object.freeze({
     enabled: true,
@@ -231,6 +231,86 @@ export function currentMediaItems(chat) {
 }
 
 /**
+ * Text of the live last user message (`ctx.chat`), used to find the same
+ * message after a preset has rebuilt and appended its own prompt entries.
+ *
+ * @param {Array<object>|undefined} chat
+ * @returns {string}
+ */
+export function currentUserText(chat, substituteParams = null) {
+    if (!Array.isArray(chat)) {
+        return '';
+    }
+
+    for (let index = chat.length - 1; index >= 0; index -= 1) {
+        if (!chat[index]?.is_user) {
+            continue;
+        }
+
+        const raw = typeof chat[index]?.mes === 'string' ? chat[index].mes : '';
+        if (!raw || typeof substituteParams !== 'function') {
+            return raw;
+        }
+
+        // The prompt builder substitutes macros such as {{user}}. Matching the
+        // raw text against the built prompt would then fail and fall back to
+        // "last user", which is exactly the preset-entry trap.
+        try {
+            const replaced = substituteParams(raw);
+            return typeof replaced === 'string' ? replaced : raw;
+        } catch {
+            return raw;
+        }
+    }
+
+    return '';
+}
+
+/**
+ * Text of the message right before the live current user message. Used as a
+ * fallback anchor when the current user message is image-only and therefore
+ * has no text to match.
+ *
+ * @param {Array<object>|undefined} chat
+ * @param {Function|null} [substituteParams]
+ * @returns {string}
+ */
+export function currentUserPreviousText(chat, substituteParams = null) {
+    if (!Array.isArray(chat)) {
+        return '';
+    }
+
+    let userIndex = -1;
+    for (let index = chat.length - 1; index >= 0; index -= 1) {
+        if (chat[index]?.is_user) {
+            userIndex = index;
+            break;
+        }
+    }
+    if (userIndex <= 0) {
+        return '';
+    }
+
+    for (let index = userIndex - 1; index >= 0; index -= 1) {
+        const raw = typeof chat[index]?.mes === 'string' ? chat[index].mes.trim() : '';
+        if (!raw) {
+            continue;
+        }
+        if (typeof substituteParams !== 'function') {
+            return raw;
+        }
+        try {
+            const replaced = substituteParams(raw);
+            return typeof replaced === 'string' ? replaced : raw;
+        } catch {
+            return raw;
+        }
+    }
+
+    return '';
+}
+
+/**
  * Applies the projection to a CHAT_COMPLETION_SETTINGS_READY payload.
  * The payload can be `generate_data` itself or an object wrapping it.
  *
@@ -283,6 +363,14 @@ export async function applySettingsReadyToEvent(
         if (usable.length > 0) {
             const restored = restoreMedia(messages, usable, {
                 mode: settings.injection,
+                anchorText: [
+                    currentUserText(ctx?.chat),
+                    currentUserText(ctx?.chat, ctx?.substituteParams),
+                ],
+                anchorPreviousText: [
+                    currentUserPreviousText(ctx?.chat),
+                    currentUserPreviousText(ctx?.chat, ctx?.substituteParams),
+                ],
             });
 
             if (restored.changed) {
@@ -375,7 +463,7 @@ function buildSettingsPanel() {
                     <span>注入位置</span>
                     <select id="ofo_injection">
                         <option value="auto">自动（最小改动）</option>
-                        <option value="merge">并入最后一条 user</option>
+                        <option value="merge">并入本轮 user（找不到时最后一条）</option>
                         <option value="before-tail">插在尾部工具块前</option>
                         <option value="append">末尾追加 user</option>
                     </select>
@@ -532,6 +620,8 @@ function exposeApi() {
         applySettingsReadyToEvent,
         chatMediaStats,
         currentMediaItems,
+        currentUserText,
+        currentUserPreviousText,
         maskMediaExceptLast,
         restoreMedia,
         mediaItemsToParts,

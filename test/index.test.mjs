@@ -5,6 +5,8 @@ import {
     applySettingsReadyToEvent,
     chatMediaStats,
     currentMediaItems,
+    currentUserPreviousText,
+    currentUserText,
 } from '../index.js';
 
 const IMG = (url = 'data:image/png;base64,AAAA') => ({
@@ -238,6 +240,122 @@ test('restore adds current media when a preset dropped it', async () => {
     assert.equal(generateData.messages[0].content.length, 2);
     assert.equal(generateData.messages[0].content[1].image_url.url, 'data:image/png;base64,AAAA');
     assert.equal(original[0].content.length, 1);
+});
+
+test('currentUserText substitutes macros before matching the built prompt', () => {
+    const chat = [{ is_user: true, mes: '你好，{{user}}。' }];
+
+    assert.equal(currentUserText(chat), '你好，{{user}}。');
+    assert.equal(
+        currentUserText(chat, text => text.replace('{{user}}', '旅人')),
+        '你好，旅人。',
+    );
+});
+
+test('restore merges into the live user even when preset user prompts trail it', async () => {
+    const text = '这是本轮用户正文，应该把图片放回这里';
+    const chat = [{
+        is_user: true,
+        mes: text,
+        extra: { media: [{ type: 'image', url: 'https://example.com/live.png' }] },
+    }];
+    const generateData = {
+        messages: [
+            message('user', [TEXT(text)]),
+            message('assistant', [TEXT('previous reply')]),
+            message('user', [TEXT('【ToolCall引导】用户调度')]),
+            message('system', [TEXT('tail scaffold')]),
+        ],
+    };
+
+    const report = await applySettingsReadyToEvent(
+        generateData,
+        { enabled: true, restore: true, injection: 'auto' },
+        { chat },
+        deps,
+    );
+
+    assert.equal(currentUserText(chat), text);
+    assert.equal(report.reason, 'restored');
+    assert.equal(report.mode, 'merge');
+    assert.equal(report.anchorIndex, 0);
+    assert.equal(report.index, 0);
+    assert.equal(generateData.messages.length, 4);
+    assert.equal(generateData.messages[0].content.length, 2);
+    assert.equal(generateData.messages[0].content[1].image_url.url, 'data:image/png;base64,AAAA');
+    assert.deepEqual(generateData.messages[2].content, [TEXT('【ToolCall引导】用户调度')]);
+    assert.deepEqual(generateData.messages[3].content, [TEXT('tail scaffold')]);
+});
+
+test('restore anchors an image-only current turn by the preceding assistant text', async () => {
+    const chat = [
+        { is_user: false, mes: 'previous reply' },
+        {
+            is_user: true,
+            mes: '',
+            extra: { media: [{ type: 'image', url: 'https://example.com/image-only.png' }] },
+        },
+    ];
+    const generateData = {
+        messages: [
+            message('assistant', [TEXT('previous reply')]),
+            message('user', []),
+            message('user', [TEXT('【ToolCall引导】用户调度')]),
+        ],
+    };
+
+    const report = await applySettingsReadyToEvent(
+        generateData,
+        { enabled: true, restore: true, injection: 'auto' },
+        { chat },
+        deps,
+    );
+
+    assert.equal(currentUserText(chat), '');
+    assert.equal(currentUserPreviousText(chat), 'previous reply');
+    assert.equal(report.reason, 'restored');
+    assert.equal(report.mode, 'merge');
+    assert.equal(report.anchorIndex, 1);
+    assert.equal(report.index, 1);
+    assert.equal(generateData.messages.length, 3);
+    assert.deepEqual(generateData.messages[1].content, [
+        IMG('data:image/png;base64,AAAA'),
+    ]);
+    assert.deepEqual(generateData.messages[2].content, [TEXT('【ToolCall引导】用户调度')]);
+});
+
+test('restore prefers the live user after the previous assistant over a duplicate preset user', async () => {
+    const chat = [
+        { is_user: false, mes: 'previous reply' },
+        {
+            is_user: true,
+            mes: '继续',
+            extra: { media: [{ type: 'image', url: 'https://example.com/dup.png' }] },
+        },
+    ];
+    const generateData = {
+        messages: [
+            message('assistant', [TEXT('previous reply')]),
+            message('user', [TEXT('继续')]),
+            message('user', [TEXT('继续')]),
+        ],
+    };
+
+    const report = await applySettingsReadyToEvent(
+        generateData,
+        { enabled: true, restore: true, injection: 'auto' },
+        { chat },
+        deps,
+    );
+
+    assert.equal(report.reason, 'restored');
+    assert.equal(report.anchorIndex, 1);
+    assert.equal(report.index, 1);
+    assert.deepEqual(generateData.messages[1].content, [
+        TEXT('继续'),
+        IMG('data:image/png;base64,AAAA'),
+    ]);
+    assert.deepEqual(generateData.messages[2].content, [TEXT('继续')]);
 });
 
 test('restore removes stringified media residue and historical images', async () => {

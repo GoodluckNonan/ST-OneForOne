@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {
     MEDIA_MASK_TEXT,
     MEDIA_NOTE_TEXT,
+    findUserIndexByText,
     hasToolFlow,
     injectMedia,
     restoreMedia,
@@ -95,6 +96,40 @@ test('injectMedia auto merges when the tail is not a tool scaffold', () => {
     assert.equal(result.report.mode, 'merge');
     assert.equal(result.report.note, false);
     assert.deepEqual(result.messages[0].content, [TEXT('hello'), IMG()]);
+});
+
+test('injectMedia auto merges into the live user even when preset prompts trail it', () => {
+    const messages = [
+        message('system', [TEXT('preset')]),
+        message('user', [TEXT('这是本轮用户正文，应该把图片放回这里')]),
+        message('assistant', [TEXT('ok')]),
+        message('user', [TEXT('【ToolCall引导】用户调度')]),
+        message('system', [TEXT('tail scaffold')]),
+    ];
+
+    const result = injectMedia(messages, [IMG('current')], {
+        mode: 'auto',
+        anchorText: '这是本轮用户正文，应该把图片放回这里',
+    });
+
+    assert.equal(result.report.mode, 'merge');
+    assert.equal(result.report.anchorIndex, 1);
+    assert.equal(result.report.index, 1);
+    assert.deepEqual(result.messages[1].content, [
+        TEXT('这是本轮用户正文，应该把图片放回这里'),
+        IMG('current'),
+    ]);
+    assert.equal(result.messages[3], messages[3]);
+});
+
+test('findUserIndexByText prefers exact matches and ignores short substring hits', () => {
+    const messages = [
+        message('user', [TEXT('继续')]),
+        message('user', [TEXT('这是预设里的继续指令，不是用户消息')]),
+    ];
+
+    assert.equal(findUserIndexByText(messages, '继续'), 0);
+    assert.equal(findUserIndexByText(messages, '不存在的正文'), -1);
 });
 
 test('injectMedia does not mutate input when there are no parts', () => {

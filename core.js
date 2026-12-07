@@ -24,6 +24,8 @@
  *   hasToolFlow(messages)
  *   tailScaffoldStart(messages)
  *   lastUserIndex(messages)
+ *   messageTextOf(message)
+ *   findUserIndexByText(messages, text)
  *   scrubMediaArtifacts(messages, options) -> { messages, changed, report }
  *   injectMedia(messages, parts, options) -> { messages, changed, report }
  *   restoreMedia(messages, currentParts, options) -> { messages, changed, report }
@@ -368,6 +370,120 @@ export function lastUserIndex(messages) {
     return -1;
 }
 
+/**
+ * Extracts the textual part of a chat-completion message. Used only to find
+ * the current user turn again after a preset has rebuilt the prompt.
+ */
+export function messageTextOf(message) {
+    if (!message || typeof message !== 'object') {
+        return '';
+    }
+    if (typeof message.content === 'string') {
+        return message.content;
+    }
+    if (!Array.isArray(message.content)) {
+        return '';
+    }
+
+    return message.content
+        .filter(part => part?.type === 'text' && typeof part.text === 'string')
+        .map(part => part.text)
+        .join('\n');
+}
+
+function normalizeMessageText(text) {
+    return String(text).replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * Finds the prompt-side copy of the live current user message.
+ *
+ * SillyTavern presets often place prompt entries after the `chatHistory`
+ * marker. The last `user` in the final request is then a preset instruction,
+ * not the message the human just sent. Matching the live `ctx.chat` text is
+ * safer than trusting "the last user".
+ *
+ * Exact normalized matches win. A longer text may also match as a substring
+ * when a preset added a prefix/suffix; short texts require an exact match to
+ * avoid false positives inside preset prose.
+ */
+export function findUserIndexByText(messages, text) {
+    return findMessageIndexByText(messages, text, 'user');
+}
+
+/**
+ * Finds the first user message after a known assistant message. This is the
+ * fallback for an image-only current user message, which has no text to match
+ * but normally follows an assistant reply in the prompt.
+ */
+export function findUserIndexAfterText(messages, text) {
+    const assistantIndex = findMessageIndexByText(messages, text, 'assistant');
+    if (assistantIndex < 0) {
+        return -1;
+    }
+
+    for (let index = assistantIndex + 1; index < messages.length; index += 1) {
+        if (roleOf(messages[index]) === 'user') {
+            return index;
+        }
+    }
+
+    return -1;
+}
+
+function findMessageIndexByText(messages, text, role) {
+    if (!Array.isArray(messages)) {
+        return -1;
+    }
+
+    const needles = (Array.isArray(text) ? text : [text])
+        .map(normalizeMessageText)
+        .filter(Boolean);
+    if (needles.length === 0) {
+        return -1;
+    }
+
+    let substringMatch = -1;
+
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+        const message = messages[index];
+        if (roleOf(message) !== role) {
+            continue;
+        }
+
+        const haystack = normalizeMessageText(messageTextOf(message));
+        if (!haystack) {
+            continue;
+        }
+        if (needles.some(needle => haystack === needle)) {
+            return index;
+        }
+        if (substringMatch < 0 && needles.some(needle => needle.length >= 8 && haystack.includes(needle))) {
+            substringMatch = index;
+        }
+    }
+
+    return substringMatch;
+}
+
+function userTextMatches(messages, index, text) {
+    if (index < 0) {
+        return false;
+    }
+    const needles = (Array.isArray(text) ? text : [text])
+        .map(normalizeMessageText)
+        .filter(Boolean);
+    if (needles.length === 0) {
+        // An image-only live turn has no text in the prompt copy. Require the
+        // candidate to be text-empty too; a preset user prompt with prose is
+        // not the live turn.
+        return messageTextOf(messages[index]).trim() === '';
+    }
+    const haystack = normalizeMessageText(messageTextOf(messages[index]));
+    return needles.some(needle => haystack === needle
+        || (needle.length >= 8 && haystack.includes(needle)));
+}
+
 function isToolPart(part) {
     if (!part || typeof part !== 'object') {
         return false;
@@ -512,7 +628,10 @@ function normalizeMode(mode) {
     return INJECTION_MODES.includes(mode) ? mode : 'auto';
 }
 
-function pickAutoMode(messages) {
+function pickAutoMode(messages, anchorIndex = -1) {
+    if (anchorIndex >= 0) {
+        return 'merge';
+    }
     const tail = tailScaffoldStart(messages);
     if (tail < messages.length && roleOf(messages[tail]) === 'assistant') {
         return 'before-tail';
@@ -573,6 +692,7 @@ export function injectMedia(messages, parts, options = {}) {
         requestedMode: normalizeMode(options.mode),
         mode: normalizeMode(options.mode),
         index: -1,
+        anchorIndex: -1,
         inserted: 0,
         note: false,
         messagesBefore: length,
@@ -588,7 +708,22 @@ export function injectMedia(messages, parts, options = {}) {
     }
 
     const requestedMode = normalizeMode(options.mode);
-    const mode = requestedMode === 'auto' ? pickAutoMode(messages) : requestedMode;
+    let anchorIndex = -1;
+    if (options.anchorPreviousText) {
+        const previousAnchor = findUserIndexAfterText(messages, options.anchorPreviousText);
+        // The next user after the previous assistant is normally the live user.
+        // Verify it carries the live text (or is empty for an image-only turn)
+        // so a short assistant reply that also appears in a preset cannot win.
+        if (userTextMatches(messages, previousAnchor, options.anchorText)) {
+            anchorIndex = previousAnchor;
+        }
+    }
+    if (anchorIndex < 0) {
+        anchorIndex = findUserIndexByText(messages, options.anchorText);
+    }
+    const mode = requestedMode === 'auto'
+        ? pickAutoMode(messages, anchorIndex)
+        : requestedMode;
     const note = options.note === false
         ? ''
         : (typeof options.note === 'string' ? options.note : MEDIA_NOTE_TEXT);
@@ -598,7 +733,7 @@ export function injectMedia(messages, parts, options = {}) {
     let usedMode = mode;
 
     if (mode === 'merge') {
-        index = lastUserIndex(messages);
+        index = anchorIndex >= 0 ? anchorIndex : lastUserIndex(messages);
         if (index >= 0) {
             result = mergeIntoLastUser(messages, index, mediaParts);
         } else {
@@ -624,6 +759,7 @@ export function injectMedia(messages, parts, options = {}) {
             reason: 'injected',
             mode: usedMode,
             index,
+            anchorIndex,
             inserted: mediaParts.length,
             note: Boolean(note) && usedMode !== 'merge',
             messagesAfter: result.length,
@@ -644,6 +780,7 @@ export function restoreMedia(messages, currentParts, options = {}) {
         requestedMode: normalizeMode(options.mode),
         mode: normalizeMode(options.mode),
         index: -1,
+        anchorIndex: -1,
         inserted: 0,
         scrubbed: 0,
         maskedMedia: 0,
@@ -677,6 +814,7 @@ export function restoreMedia(messages, currentParts, options = {}) {
             reason: 'restored',
             mode: injected.report.mode,
             index: injected.report.index,
+            anchorIndex: injected.report.anchorIndex,
             inserted: injected.report.inserted,
             note: injected.report.note,
             scrubbed: scrubbed.report.scrubbed,
