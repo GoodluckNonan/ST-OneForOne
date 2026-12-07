@@ -25,3 +25,7 @@ SillyTavern 扩展：只把本轮媒体发给模型，历史媒体不进入请�
 - `before-tail`：先找到尾部连续的工具/函数块起点，在它前面插入新 user，并加 `【本轮附件】`；适合末尾带工具调用/结果的预设，user 不会插进 tool_calls 与 tool result 之间。
 - `append`：在末尾新增一条带 `【本轮附件】` 的 user，已有消息一概不动；适合重建后没有可用 user、只剩 system/assistant 的预设，兼容性最好，但会改变最后一条消息。
 - `auto`：先按 `ctx.chat` 本轮 user 的正文（无正文则用前一条 assistant）在请求里定位它，找到就用 `merge`；找不到再看尾部工具块：起点是 assistant 工具调用时用 `before-tail`，否则有 user 用 `merge`，没有 user 用 `append`。不确定预设结构时用它。
+
+### 传输层补图
+
+有些预设会在自己的 `fetch` 钩子里重写整个 `messages`（例如 Kunlun 防截断），事件层的补图会被覆盖。开启补回时，`transport.js` 会暂存本轮媒体，并安装一个 `fetch` 包装器；等预设重写后，检测消息数、角色序列、最后一条 user 文本、图片数是否变化，再把缺少的图片并进最终请求。只处理 `/api/backends/*/generate`，每次请求只用一次；最终消息以 `tool` 结尾时跳过，避免打断工具链；不删消息、不改存档。

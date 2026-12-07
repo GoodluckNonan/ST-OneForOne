@@ -31,9 +31,22 @@ import {
     restoreMedia,
 } from './core.js';
 import { clearMediaCache, mediaItemsToParts } from './media.js';
+import {
+    applyTransportProjection,
+    clearPendingTransport,
+    createMessagesSnapshot,
+    detectMessagesRewrite,
+    getLastTransportReport,
+    getPendingTransport,
+    getTransportInstallInfo,
+    hasPendingTransport,
+    installFetchBridge,
+    mediaPartSignature,
+    setPendingTransport,
+} from './transport.js';
 
 export const MODULE_NAME = 'ST-OneForOne';
-export const VERSION = '0.4.1';
+export const VERSION = '0.5.0';
 
 export const DEFAULT_SETTINGS = Object.freeze({
     enabled: true,
@@ -330,6 +343,10 @@ export async function applySettingsReadyToEvent(
     ctx = getHostContext(),
     deps = {},
 ) {
+    // A request is starting. Never let a previous request's media leak into
+    // this one if the preset bypasses the transport bridge.
+    clearPendingTransport();
+
     const generateData = generateDataOf(eventData);
 
     if (!generateData) {
@@ -361,21 +378,36 @@ export async function applySettingsReadyToEvent(
         const usable = materialized.parts.filter(part => isMediaPart(part));
 
         if (usable.length > 0) {
+            const anchorText = [
+                currentUserText(ctx?.chat),
+                currentUserText(ctx?.chat, ctx?.substituteParams),
+            ];
+            const anchorPreviousText = [
+                currentUserPreviousText(ctx?.chat),
+                currentUserPreviousText(ctx?.chat, ctx?.substituteParams),
+            ];
             const restored = restoreMedia(messages, usable, {
                 mode: settings.injection,
-                anchorText: [
-                    currentUserText(ctx?.chat),
-                    currentUserText(ctx?.chat, ctx?.substituteParams),
-                ],
-                anchorPreviousText: [
-                    currentUserPreviousText(ctx?.chat),
-                    currentUserPreviousText(ctx?.chat, ctx?.substituteParams),
-                ],
+                anchorText,
+                anchorPreviousText,
             });
+            const finalMessages = restored.changed ? restored.messages : messages;
 
             if (restored.changed) {
                 generateData.messages = restored.messages;
             }
+
+            // Some presets replace the entire messages array inside their own
+            // fetch hook, after this event. Keep the parts and a structural
+            // snapshot so the transport bridge can recognise that replacement
+            // and put the image into the final body.
+            setPendingTransport({
+                parts: usable,
+                messages: finalMessages,
+                anchorText,
+                anchorPreviousText,
+                mode: settings.injection,
+            });
 
             return {
                 ...restored.report,
@@ -564,8 +596,21 @@ async function handleSettingsReady(eventData) {
 
 function handleChatChanged() {
     clearMediaCache();
+    clearPendingTransport();
     lastReport = null;
     updateStatus(getHostContext());
+}
+
+function installTransportBridge() {
+    return installFetchBridge({
+        target: globalThis,
+        onReport(report) {
+            lastReport = {
+                ...(lastReport || {}),
+                transport: report,
+            };
+        },
+    });
 }
 
 function installEventHandlers(ctx = getHostContext()) {
@@ -615,9 +660,20 @@ function exposeApi() {
             version: VERSION,
             settings: getSettings(getHostContext()),
             lastReport,
+            transport: getLastTransportReport(),
+            transportInstall: getTransportInstallInfo(),
+            pendingTransport: hasPendingTransport(),
             stats: chatMediaStats(getHostContext()?.chat),
         }),
         applySettingsReadyToEvent,
+        applyTransportProjection,
+        detectMessagesRewrite,
+        createMessagesSnapshot,
+        mediaPartSignature,
+        setPendingTransport,
+        clearPendingTransport,
+        getPendingTransport,
+        installTransportBridge,
         chatMediaStats,
         currentMediaItems,
         currentUserText,
@@ -662,6 +718,7 @@ export async function init() {
     initialized = true;
     readSettings(ctx);
     installEventHandlers(ctx);
+    installTransportBridge();
     renderSettingsPanel(ctx);
     exposeApi();
     return true;
