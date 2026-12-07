@@ -25,9 +25,15 @@ import {
     INJECTION_MODES,
     MEDIA_MASK_TEXT,
     MEDIA_NOTE_TEXT,
+    contentPartsOf,
     countImages,
+    findUserIndexAfterText,
+    findUserIndexByText,
+    isImagePart,
     isMediaPart,
+    lastUserIndex,
     maskMediaExceptLast,
+    messageTextOf,
     restoreMedia,
 } from './core.js';
 import { clearMediaCache, mediaItemsToParts } from './media.js';
@@ -46,7 +52,7 @@ import {
 } from './transport.js';
 
 export const MODULE_NAME = 'ST-OneForOne';
-export const VERSION = '0.5.0';
+export const VERSION = '0.5.1';
 
 export const DEFAULT_SETTINGS = Object.freeze({
     enabled: true,
@@ -323,6 +329,80 @@ export function currentUserPreviousText(chat, substituteParams = null) {
     return '';
 }
 
+function normalizedText(value) {
+    return String(value ?? '').replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * Finds the image parts that SillyTavern itself already inlined for the live
+ * user turn. Reusing them avoids a second fetch of the raw attachment and
+ * keeps SillyTavern's compression/quality settings. If the prompt no longer
+ * contains the live image (a preset removed it before this event), returns an
+ * empty array so the caller can fall back to the live `extra.media` source.
+ *
+ * @param {Array<object>} messages
+ * @param {string[]} anchorTexts raw and macro-substituted live user text
+ * @param {string[]} previousTexts raw and substituted preceding message text
+ * @param {number} expected number of live images
+ * @returns {Array<object>}
+ */
+export function promptImagesForCurrentTurn(
+    messages,
+    anchorTexts = [],
+    previousTexts = [],
+    expected = 0,
+) {
+    if (!Array.isArray(messages) || expected <= 0) {
+        return [];
+    }
+
+    const candidates = [];
+    const addCandidate = index => {
+        if (index >= 0 && !candidates.includes(index)) {
+            candidates.push(index);
+        }
+    };
+
+    addCandidate(findUserIndexAfterText(messages, previousTexts));
+    addCandidate(findUserIndexByText(messages, anchorTexts));
+
+    const imagesAt = index => {
+        const parts = contentPartsOf(messages[index]);
+        return Array.isArray(parts) ? parts.filter(isImagePart) : [];
+    };
+
+    for (const index of candidates) {
+        const images = imagesAt(index);
+        if (images.length >= expected) {
+            return images.slice(-expected);
+        }
+    }
+
+    // Image-only first turn: there is no text anchor. Only inspect the last
+    // user message. Scanning further back would happily pick a historical
+    // image when the live image was already stripped from the prompt.
+    const wantsText = anchorTexts.some(text => normalizedText(text) !== '');
+    const lastUser = lastUserIndex(messages);
+    if (lastUser >= 0) {
+        const images = imagesAt(lastUser);
+        if (images.length >= expected) {
+            if (!wantsText) {
+                return images.slice(-expected);
+            }
+            const text = normalizedText(messageTextOf(messages[lastUser]));
+            const matches = anchorTexts.some(anchor => {
+                const wanted = normalizedText(anchor);
+                return wanted !== '' && (text === wanted || text.includes(wanted));
+            });
+            if (matches) {
+                return images.slice(-expected);
+            }
+        }
+    }
+
+    return [];
+}
+
 /**
  * Applies the projection to a CHAT_COMPLETION_SETTINGS_READY payload.
  * The payload can be `generate_data` itself or an object wrapping it.
@@ -373,19 +453,47 @@ export async function applySettingsReadyToEvent(
     }
 
     if (settings.restore === true && stats.currentImages > 0) {
-        const items = currentMediaItems(ctx?.chat);
-        const materialized = await mediaItemsToParts(items, deps);
-        const usable = materialized.parts.filter(part => isMediaPart(part));
+        const anchorText = [
+            currentUserText(ctx?.chat),
+            currentUserText(ctx?.chat, ctx?.substituteParams),
+        ];
+        const anchorPreviousText = [
+            currentUserPreviousText(ctx?.chat),
+            currentUserPreviousText(ctx?.chat, ctx?.substituteParams),
+        ];
+
+        // SillyTavern has already inlined and compressed the live images into
+        // the prompt at this point. Prefer those parts: fetching the raw
+        // attachment a second time can be slow, can exceed the transport size
+        // limit, or can yield a remote URL the backend cannot read.
+        const promptImages = promptImagesForCurrentTurn(
+            messages,
+            anchorText,
+            anchorPreviousText,
+            stats.currentImages,
+        );
+
+        let usable = promptImages.filter(part => isMediaPart(part));
+        let mediaReport;
 
         if (usable.length > 0) {
-            const anchorText = [
-                currentUserText(ctx?.chat),
-                currentUserText(ctx?.chat, ctx?.substituteParams),
-            ];
-            const anchorPreviousText = [
-                currentUserPreviousText(ctx?.chat),
-                currentUserPreviousText(ctx?.chat, ctx?.substituteParams),
-            ];
+            mediaReport = {
+                requested: stats.currentImages,
+                images: usable.length,
+                inlined: usable.length,
+                remote: 0,
+                skipped: 0,
+                failed: 0,
+                source: 'prompt',
+            };
+        } else {
+            const items = currentMediaItems(ctx?.chat);
+            const materialized = await mediaItemsToParts(items, deps);
+            usable = materialized.parts.filter(part => isMediaPart(part));
+            mediaReport = { ...materialized.report, source: 'chat' };
+        }
+
+        if (usable.length > 0) {
             const restored = restoreMedia(messages, usable, {
                 mode: settings.injection,
                 anchorText,
@@ -417,7 +525,7 @@ export async function applySettingsReadyToEvent(
                 currentImages: stats.currentImages,
                 historyMedia: stats.total - stats.current,
                 historyImages: stats.totalImages - stats.currentImages,
-                media: materialized.report,
+                media: mediaReport,
             };
         }
     }

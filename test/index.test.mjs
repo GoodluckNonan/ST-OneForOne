@@ -242,6 +242,37 @@ test('restore adds current media when a preset dropped it', async () => {
     assert.equal(original[0].content.length, 1);
 });
 
+test('restore reuses the image already inlined in the prompt and does not fetch it again', async () => {
+    const chat = currentChat('https://example.com/raw-second-image.png');
+    const promptUrl = 'data:image/webp;base64,PROMPT_ALREADY_COMPRESSED';
+    const generateData = {
+        messages: [
+            message('user', [IMG(promptUrl)]),
+            message('assistant', [TEXT('previous reply')]),
+            message('user', [IMG(promptUrl)]),
+        ],
+    };
+    let fetched = 0;
+
+    const report = await applySettingsReadyToEvent(
+        generateData,
+        { enabled: true, restore: true, injection: 'merge' },
+        { chat },
+        {
+            fetchImpl: async () => {
+                fetched += 1;
+                throw new Error('raw media fetch should not run');
+            },
+        },
+    );
+
+    assert.equal(report.reason, 'restored');
+    assert.equal(report.media.source, 'prompt');
+    assert.equal(report.media.inlined, 1);
+    assert.equal(fetched, 0);
+    assert.equal(generateData.messages[2].content[1].image_url.url, promptUrl);
+});
+
 test('currentUserText substitutes macros before matching the built prompt', () => {
     const chat = [{ is_user: true, mes: '你好，{{user}}。' }];
 
